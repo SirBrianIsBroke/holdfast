@@ -94,3 +94,31 @@ it('returns a durable receipt when a confirmation is retried over HTTP', async (
   expect(first.statusCode).toBe(200);
   expect(second.json()).toEqual({ ...first.json(), replayed: true });
 });
+
+it('blocks cross-origin reads before issuing a session', async () => {
+  const result = await app.inject({
+    url: '/api/state',
+    headers: { 'sec-fetch-site': 'same-site' },
+  });
+  expect(result.statusCode).toBe(403);
+  expect(result.headers['set-cookie']).toBeUndefined();
+});
+
+it('rejects two session cookies on a write', async () => {
+  const response = await app.inject({
+    method: 'POST',
+    url: '/api/holds',
+    headers: { ...headers(), cookie: `${cookie}; ${cookie}` },
+    payload: { seats: ['A1'] },
+  });
+  expect(response.statusCode).toBe(401);
+});
+it('requires an empty object to start a race', async () => {
+  const response = await app.inject({
+    method: 'POST',
+    url: '/api/race',
+    headers: headers(),
+    payload: { other: true },
+  });
+  expect(response.statusCode).toBe(400);
+});

@@ -19,6 +19,16 @@ const holdSchema = z
   .strict();
 const idSchema = z.object({ holdId: z.string().uuid() }).strict();
 
+function readSession(cookie?: string) {
+  const entries = cookie
+    ?.split(';')
+    .map((part) => part.trim())
+    .filter((part) => part.startsWith('hf_session='));
+  if (!entries || entries.length !== 1) return;
+  const value = entries[0].slice('hf_session='.length);
+  return /^[a-f0-9]{64}$/.test(value) ? value : undefined;
+}
+
 export async function createApp(
   store: Store,
   origins = ['http://127.0.0.1:5179', 'http://127.0.0.1:3010'],
@@ -31,19 +41,23 @@ export async function createApp(
     reply.header('X-Content-Type-Options', 'nosniff');
     reply.header('Referrer-Policy', 'same-origin');
     reply.header('X-Frame-Options', 'DENY');
-    if (!request.url.startsWith('/api/')) return;
+    if (!request.routeOptions.url?.startsWith('/api/')) return;
     reply.header('Cache-Control', 'no-store');
+    reply.header('Cross-Origin-Resource-Policy', 'same-origin');
+    const originHeader = request.headers.origin;
+    const site = request.headers['sec-fetch-site'];
+    if (
+      (originHeader !== undefined && !origins.includes(originHeader)) ||
+      site === 'cross-site' ||
+      (site === 'same-site' && !originHeader)
+    ) {
+      return reply.code(403).send({ code: 'ORIGIN', error: 'Use a same-origin request.' });
+    }
     if (request.method === 'POST') {
-      if (request.headers.origin && !origins.includes(request.headers.origin)) {
-        return reply
-          .code(403)
-          .send({ code: 'ORIGIN', error: 'This origin cannot change reservations.' });
-      }
-      if (
-        request.headers['sec-fetch-site'] === 'cross-site' ||
-        !request.headers['content-type']?.startsWith('application/json')
-      ) {
-        return reply.code(403).send({ code: 'ORIGIN', error: 'Use a same-origin JSON request.' });
+      const mediaType = request.headers['content-type']?.split(';', 1)[0].trim().toLowerCase();
+      const expected = 'application/json';
+      if (mediaType !== expected) {
+        return reply.code(415).send({ code: 'TYPE', error: `Expected ${expected}.` });
       }
     }
   });
@@ -69,7 +83,7 @@ export async function createApp(
   });
 
   const owner = (cookie: string | undefined) => {
-    const session = /(?:^|;\s*)hf_session=([a-f0-9]{64})(?:;|$)/.exec(cookie ?? '')?.[1];
+    const session = readSession(cookie);
     if (!session)
       throw new DomainError(401, 'SESSION', 'Refresh the page to start a reservation session.');
     return session;
@@ -77,10 +91,8 @@ export async function createApp(
 
   app.get('/api/health', async () => ({ status: 'ok', service: 'holdfast' }));
   app.get('/api/state', async (request, reply) => {
-    let session: string;
-    try {
-      session = owner(request.headers.cookie);
-    } catch {
+    let session = readSession(request.headers.cookie);
+    if (!session) {
       session = randomBytes(32).toString('hex');
       const secure = origins.some((origin) => origin.startsWith('https://')) ? '; Secure' : '';
       reply.header(
@@ -116,6 +128,7 @@ export async function createApp(
     { config: { rateLimit: { max: 3, timeWindow: '1 minute' } } },
     async (request, reply) => {
       owner(request.headers.cookie);
+      z.strictObject({}).parse(request.body);
       if (raceRunning)
         return reply
           .code(409)
